@@ -16,12 +16,12 @@ pub struct PageRecord {
     /// `text` (the PDF's own text layer) or `ocr`.
     pub source: String,
     pub lang: Option<String>,
-    /// Which step of the language chain decided: `user`, `text-layer`, `ocr-sample`.
+    /// Which step of the language chain decided: `user`, `text-layer`, `metadata`, `ocr-sample`, `record` (a retry).
     pub lang_by: Option<String>,
     /// Mean confidence of the OCR, 0–100. `None` for the text layer.
     pub conf: Option<i32>,
     /// Why a person should look: `low_conf`, `text_layer_rejected:<why>`, `ocr_junk:<why>`,
-    /// `retried_best`, `empty`.
+    /// `retried_best`, `retried`, `empty`.
     pub flags: Vec<String>,
     pub secs: f32,
     pub text: String,
@@ -41,18 +41,22 @@ pub struct Registry {
     pub done: BTreeMap<u32, PageRecord>,
 }
 
+/// Reads a record without opening it for writing. A line cut off by a crash is ignored.
+pub fn load(path: &Path) -> std::io::Result<BTreeMap<u32, PageRecord>> {
+    let mut done = BTreeMap::new();
+    for line in BufReader::new(File::open(path)?).lines() {
+        if let Ok(rec) = serde_json::from_str::<PageRecord>(&line?) {
+            done.insert(rec.page, rec);
+        }
+    }
+    Ok(done)
+}
+
 impl Registry {
     /// Opens the record, keeping what is already there unless `fresh`. A last line cut off by a
     /// crash is ignored; the page it held is simply done again.
     pub fn open(path: &Path, fresh: bool) -> std::io::Result<Self> {
-        let mut done = BTreeMap::new();
-        if !fresh && path.exists() {
-            for line in BufReader::new(File::open(path)?).lines() {
-                if let Ok(rec) = serde_json::from_str::<PageRecord>(&line?) {
-                    done.insert(rec.page, rec);
-                }
-            }
-        }
+        let done = if !fresh && path.exists() { load(path)? } else { BTreeMap::new() };
         let file = if fresh {
             File::create(path)?
         } else {
@@ -91,6 +95,10 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)
+    }
+
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         std::fs::write(path, serde_json::to_string_pretty(self).map_err(std::io::Error::other)? + "\n")
     }

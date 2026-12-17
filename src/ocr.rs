@@ -10,7 +10,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(tessdata: &Path, lang: &str) -> Result<Self> {
-        let file = tessdata.join(format!("{lang}.traineddata"));
+        // Script models (`Latin`) live in a `script/` subdirectory in the upstream layout; Tesseract
+        // takes `script/Latin` as the language name there.
+        let mut file = tessdata.join(format!("{lang}.traineddata"));
+        let mut lang = lang.to_string();
+        let scripted = tessdata.join("script").join(format!("{lang}.traineddata"));
+        if !file.is_file() && scripted.is_file() {
+            file = scripted;
+            lang = format!("script/{lang}");
+        }
+        let lang = lang.as_str();
         if !file.is_file() {
             // Debian names the script models tesseract-ocr-script-<name>, the languages tesseract-ocr-<code>.
             let package = match lang {

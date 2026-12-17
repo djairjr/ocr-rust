@@ -19,6 +19,8 @@ use std::{
 };
 
 const DPI: f32 = 300.0;
+/// A retried page is rendered larger: the first reading at 300 dpi is what failed.
+const RETRY_DPI: f32 = 400.0;
 /// Below this mean confidence a page is read again with the better model, and flagged if it stays.
 const LOW_CONF: i32 = 70;
 /// Pages OCR'd to find the language when nothing else decides.
@@ -39,10 +41,29 @@ pub struct Options {
     pub force: bool,
     pub force_ocr: bool,
     pub keep_headers: bool,
+    /// Read again the pages a person was asked to look at, at a higher resolution, and keep the
+    /// new reading only where it is better.
+    pub retry: bool,
     pub pages: Option<(u32, u32)>,
     pub inspect: bool,
     /// OCR workers; `None` is half the hardware threads.
     pub jobs: Option<usize>,
+}
+
+/// What a run produced. The command line prints it; the MCP server must not, because over stdio
+/// standard output is the protocol.
+pub struct Report {
+    pub code: i32,
+    /// The file written, when the output went to a file.
+    pub file: Option<PathBuf>,
+    /// The output itself, when it was asked for on standard output (`-o -`).
+    pub stdout: Option<String>,
+}
+
+impl Report {
+    fn code(code: i32) -> Self {
+        Self { code, file: None, stdout: None }
+    }
 }
 
 /// Exit codes, one meaning across the family: 0 done, 1 a person is needed, 2 could not be done.
@@ -81,6 +102,20 @@ fn decide_language(
     }
     let mut log = vec!["- user: no --lang given".to_string()];
 
+    // A retry is about pages already read: the language those readings used is the one to keep,
+    // unless the person names another with --lang.
+    if opts.retry {
+        let mut votes: HashMap<&str, usize> = HashMap::new();
+        for r in reg.done.values().filter(|r| r.source == "ocr") {
+            if let Some(l) = r.lang.as_deref() {
+                *votes.entry(l).or_default() += 1;
+            }
+        }
+        if let Some((l, _)) = votes.iter().max_by_key(|(_, n)| **n) {
+            return Ok((l.to_string(), "record"));
+        }
+    }
+
     // Step 3: the pages that have a text layer.
     let mut votes: HashMap<&str, usize> = HashMap::new();
     for r in reg.done.values().filter(|r| r.source == "text") {
@@ -94,7 +129,14 @@ fn decide_language(
         None => log.push("- text layer: no page with a usable text layer".into()),
     }
 
-    // Step 4: OCR a few pages with the Latin-script model and detect on what comes out.
+    // Step 4: what the document says about itself, if that language is installed.
+    match lang::declared(&opts.input) {
+        Some(l) if tessdata.join(format!("{l}.traineddata")).is_file() => return Ok((l, "metadata")),
+        Some(l) => log.push(format!("- metadata: /Lang names `{l}`, which has no model in {}", tessdata.display())),
+        None => log.push("- metadata: no usable /Lang in the document".into()),
+    }
+
+    // Step 5: OCR a few pages with the Latin-script model and detect on what comes out.
     let engine = match ocr::Engine::new(tessdata, "Latin") {
         Ok(e) => e,
         Err(e) => {
@@ -106,12 +148,11 @@ fn decide_language(
     let sample: Vec<u32> = ocr_pages.iter().step_by(step).take(SAMPLE_PAGES).copied().collect();
     let mut text = String::new();
     for p in &sample {
-        if let Ok((px, w, h)) = pdf.render_gray(*p, DPI) {
-            if let Ok((t, _)) = engine.read(&px, w, h) {
+        if let Ok((px, w, h)) = pdf.render_gray(*p, DPI)
+            && let Ok((t, _)) = engine.read(&px, w, h) {
                 text.push_str(&t);
                 text.push('\n');
             }
-        }
     }
     match lang::decide(&text) {
         Ok(d) => Ok((d.code, "ocr-sample")),
@@ -179,16 +220,14 @@ fn ocr_worker(
                 return;
             }
         };
-        if conf < LOW_CONF && !text.trim().is_empty() {
-            if let Some(b) = &best {
-                if let Ok((t2, c2)) = b.read(&px, w, h) {
+        if conf < LOW_CONF && !text.trim().is_empty()
+            && let Some(b) = &best
+                && let Ok((t2, c2)) = b.read(&px, w, h) {
                     flags.push("retried_best".into());
                     if c2 > conf {
                         (text, conf) = (t2, c2);
                     }
                 }
-            }
-        }
         if text.trim().is_empty() {
             flags.push("empty".into());
         } else {
@@ -238,7 +277,7 @@ fn inspect(pdf: &Pdf, first: u32, last: u32) -> i32 {
     DONE
 }
 
-pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
+pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<Report> {
     let pdfium = paths::find_pdfium(opts.pdfium.as_deref())?;
     let pdf = Pdf::open(&pdfium, &opts.input)?;
     let total = pdf.page_count();
@@ -248,7 +287,7 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
     }
 
     if opts.inspect {
-        return Ok(inspect(&pdf, first, last));
+        return Ok(Report::code(inspect(&pdf, first, last)));
     }
 
     let stem = opts.input.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
@@ -267,7 +306,10 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
     // Phase 1: the text layer, which is cheap. Pages it cannot serve are queued for OCR.
     let mut ocr_pages: Vec<(u32, Vec<String>)> = Vec::new();
     for n in first..=last {
-        if reg.done.contains_key(&n) {
+        if let Some(old) = reg.done.get(&n) {
+            if opts.retry && old.needs_person() {
+                ocr_pages.push((n, vec!["retried".to_string()]));
+            }
             continue;
         }
         if cancel.load(Ordering::Relaxed) {
@@ -314,16 +356,19 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
                 task.diagnosis = Some(diag);
                 task.recorded = reg.done.len();
                 task.write(&task_path)?;
-                return Ok(NEEDS_PERSON);
+                return Ok(Report::code(NEEDS_PERSON));
             }
         };
         task.lang = Some(lang_code.clone());
         eprintln!("language: {lang_code} (decided by {lang_by})");
         // One engine per worker, created inside the worker: Tesseract instances are independent,
         // PDFium is not, so rendering stays on this thread and only the reading is spread out.
-        let jobs = opts.jobs.unwrap_or_else(default_jobs).clamp(1, ocr_pages.len());
+        let cfg_jobs = crate::config::current().and_then(|c| c.jobs);
+        let jobs = opts.jobs.or(cfg_jobs).unwrap_or_else(default_jobs).clamp(1, ocr_pages.len());
         eprintln!("ocr: {jobs} worker(s)");
-        let best_dir = opts.tessdata_best.as_deref();
+        let cfg_best = crate::config::current().and_then(|c| c.tessdata_best.clone());
+        let best_path = opts.tessdata_best.clone().or(cfg_best);
+        let best_dir = best_path.as_deref();
         let (work_tx, work_rx) = mpsc::sync_channel::<Work>(jobs * 2);
         let work_rx = Arc::new(Mutex::new(work_rx));
         let (done_tx, done_rx) = mpsc::channel::<std::result::Result<PageRecord, String>>();
@@ -331,6 +376,15 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
         let mut record = |reg: &mut Registry, r: std::result::Result<PageRecord, String>| -> Result<()> {
             match r {
                 Ok(rec) => {
+                    // A retry replaces a reading only by a better one; otherwise the record keeps
+                    // what it had, and the page stays flagged for the person.
+                    if rec.flags.iter().any(|f| f == "retried") {
+                        let old = reg.done.get(&rec.page).and_then(|o| o.conf).unwrap_or(0);
+                        if rec.conf.unwrap_or(0) <= old {
+                            eprintln!("page {}/{total}: retry no better (conf {} vs {old}), kept", rec.page, rec.conf.unwrap_or(0));
+                            return Ok(());
+                        }
+                    }
                     eprintln!(
                         "page {}/{total}: ocr {:.1}s conf {}{}",
                         rec.page,
@@ -360,7 +414,8 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
                     break;
                 }
                 let t = Instant::now();
-                let (px, w, h) = pdf.render_gray(n, DPI)?;
+                let dpi = if flags.iter().any(|f| f == "retried") { RETRY_DPI } else { DPI };
+                let (px, w, h) = pdf.render_gray(n, dpi)?;
                 if work_tx.send(Work { n, flags, px, w, h, rendered: t }).is_err() {
                     break;
                 }
@@ -387,19 +442,21 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
     task.write(&task_path)?;
 
     let body = emit::render(&recs, opts.format, opts.keep_headers);
+    let code = if cancelled || !task.flagged.is_empty() { NEEDS_PERSON } else { DONE };
+    let mut report = Report::code(code);
     match opts.output.as_deref() {
-        Some("-") => print!("{body}"),
+        Some("-") => report.stdout = Some(body),
         other => {
             let path = other
                 .map(PathBuf::from)
                 .unwrap_or_else(|| opts.output_dir.join(format!("{stem}.{}", opts.format.ext())));
             std::fs::write(&path, body)?;
-            println!("{}", path.display());
+            report.file = Some(path);
         }
     }
     eprintln!("record: {}", reg.path().display());
     if !task.flagged.is_empty() {
         eprintln!("pages that need a person: {:?}", task.flagged);
     }
-    Ok(if cancelled || !task.flagged.is_empty() { NEEDS_PERSON } else { DONE })
+    Ok(report)
 }

@@ -16,6 +16,9 @@ pub fn pdfium_candidates(flag: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("OCR_RUST_PDFIUM") {
         v.push(PathBuf::from(p));
     }
+    if let Some(p) = crate::config::current().and_then(|c| c.pdfium.clone()) {
+        v.push(p);
+    }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         v.push(dir.join("libpdfium.so"));
     }
@@ -43,6 +46,9 @@ pub fn tessdata_candidates(flag: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(p) = std::env::var_os("OCR_RUST_TESSDATA") {
         v.push(PathBuf::from(p));
+    }
+    if let Some(p) = crate::config::current().and_then(|c| c.tessdata.clone()) {
+        v.push(p);
     }
     if let Some(h) = home() {
         v.push(h.join(".local/share/ocr-rust/tessdata"));

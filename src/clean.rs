@@ -10,8 +10,7 @@ pub fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\u{2}', "-")
-        .replace('\u{feff}', "")
-        .replace('\u{fffe}', "")
+        .replace(['\u{feff}', '\u{fffe}'], "")
         .replace('\u{c}', "\n\n")
 }
 

@@ -21,7 +21,7 @@ impl Format {
 }
 
 /// Cleaned paragraphs per page, running headers and footers removed unless `keep_headers`.
-fn pages_to_paragraphs(recs: &[&PageRecord], keep_headers: bool) -> Vec<(u32, Vec<String>)> {
+pub fn pages_to_paragraphs(recs: &[&PageRecord], keep_headers: bool) -> Vec<(u32, Vec<String>)> {
     let normalized: Vec<(u32, String)> = recs.iter().map(|r| (r.page, clean::normalize(&r.text))).collect();
     let running = if keep_headers { Vec::new() } else { clean::running_lines(&normalized) };
     normalized

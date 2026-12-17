@@ -3,6 +3,7 @@
 
 use pdfium_render::prelude::*;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -10,14 +11,25 @@ pub struct Pdf {
     doc: PdfDocument<'static>,
 }
 
+/// PDFium accepts one binding per process (a second `bind_to_library` is an error), and a long-running
+/// MCP server opens many documents. So the library is bound once, on first use, and lives for the
+/// whole process: the documents and pages borrow it, and a process that serves jobs never unloads it.
+static PDFIUM: OnceLock<std::result::Result<&'static Pdfium, String>> = OnceLock::new();
+
+fn pdfium(lib: &Path) -> Result<&'static Pdfium> {
+    PDFIUM
+        .get_or_init(|| {
+            Pdfium::bind_to_library(lib)
+                .map(|b| &*Box::leak(Box::new(Pdfium::new(b))))
+                .map_err(|e| format!("cannot load PDFium from {}: {e}", lib.display()))
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
 impl Pdf {
     pub fn open(lib: &Path, file: &Path) -> Result<Self> {
-        let bindings = Pdfium::bind_to_library(lib)
-            .map_err(|e| format!("cannot load PDFium from {}: {e}", lib.display()))?;
-        // The library must outlive every document and page; a command-line run owns the process,
-        // so it is given the process's lifetime instead of threading a lifetime through the code.
-        let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
-        let doc = pdfium
+        let doc = pdfium(lib)?
             .load_pdf_from_file(file, None)
             .map_err(|e| format!("cannot open {}: {e}", file.display()))?;
         Ok(Self { doc })

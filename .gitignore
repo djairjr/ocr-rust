@@ -1,3 +1,7 @@
 target/
+target-docker/
+.cargo-docker/
 *.task.json
 third_party/pdfium/
+*.deb
+*.deb.sha256

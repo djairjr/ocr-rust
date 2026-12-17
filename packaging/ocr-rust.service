@@ -1,0 +1,26 @@
+[Unit]
+Description=ocr-rust — MCP server (Streamable HTTP)
+After=network.target
+
+[Service]
+Type=simple
+# HTTP, not stdio: a stdio server dies with the client that spawned it.
+ExecStart=/usr/bin/ocr-rust mcp --transport http --address 127.0.0.1:9740
+Restart=on-failure
+RestartSec=2
+
+StandardOutput=journal
+StandardError=journal
+
+# Where the jobs live: the page record and the task file of each PDF.
+Environment=OCR_RUST_OUTPUT=%h/.local/share/ocr-rust/jobs
+
+# Hardening: the service reads PDFs anywhere in the home directory and writes only its own data.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/ocr-rust
+
+[Install]
+WantedBy=default.target

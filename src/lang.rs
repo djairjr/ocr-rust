@@ -18,6 +18,66 @@ fn to_tesseract(iso3: &str) -> String {
     }
 }
 
+/// The document's own declaration, the `/Lang` entry of its catalog (RFC 5646: `pt-BR`, `en`, `la`).
+/// Tagged-PDF producers set it on purpose; it is a claim, not a measurement, so the chain records
+/// it as `metadata` and lets `--lang` overrule it. `None` when absent, unreadable or not mapped.
+pub fn declared(file: &std::path::Path) -> Option<String> {
+    let doc = lopdf::Document::load(file).ok()?;
+    let root = doc.trailer.get(b"Root").ok()?;
+    let catalog = doc.dereference(root).ok()?.1.as_dict().ok()?;
+    let raw = catalog.get(b"Lang").ok()?;
+    let bytes = doc.dereference(raw).ok()?.1.as_str().ok()?;
+    from_bcp47(&decode_text(bytes))
+}
+
+/// PDF text strings are PDFDocEncoding (ASCII for any language tag) or UTF-16BE with a BOM.
+fn decode_text(b: &[u8]) -> String {
+    if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        b.iter().map(|&c| c as char).collect()
+    }
+}
+
+/// Tesseract's code for a language tag, by its primary subtag. Only languages Tesseract has a model
+/// for are listed; anything else is `None`, which sends the chain to its next step.
+pub fn from_bcp47(tag: &str) -> Option<String> {
+    let primary = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    let code = match primary.as_str() {
+        "pt" | "por" => "por",
+        "en" | "eng" => "eng",
+        "es" | "spa" => "spa",
+        "fr" | "fra" | "fre" => "fra",
+        "de" | "deu" | "ger" => "deu",
+        "it" | "ita" => "ita",
+        "nl" | "nld" | "dut" => "nld",
+        "la" | "lat" => "lat",
+        "ca" | "cat" => "cat",
+        "gl" | "glg" => "glg",
+        "ro" | "ron" | "rum" => "ron",
+        "sv" | "swe" => "swe",
+        "da" | "dan" => "dan",
+        "nb" | "nn" | "no" | "nor" => "nor",
+        "fi" | "fin" => "fin",
+        "pl" | "pol" => "pol",
+        "cs" | "ces" | "cze" => "ces",
+        "hu" | "hun" => "hun",
+        "tr" | "tur" => "tur",
+        "ru" | "rus" => "rus",
+        "uk" | "ukr" => "ukr",
+        "el" | "ell" | "gre" => "ell",
+        "he" | "heb" => "heb",
+        "ar" | "ara" => "ara",
+        "hi" | "hin" => "hin",
+        "ja" | "jpn" => "jpn",
+        "ko" | "kor" => "kor",
+        "zh" | "zho" | "chi" => if tag.to_ascii_lowercase().contains("hant") || tag.ends_with("TW") { "chi_tra" } else { "chi_sim" },
+        _ => return None,
+    };
+    Some(code.into())
+}
+
 pub fn detect(text: &str) -> Option<Detection> {
     let info = whatlang::detect(text)?;
     Some(Detection {
@@ -59,6 +119,42 @@ mod tests {
         assert_eq!(decide(pt).unwrap().code, "por");
         assert_eq!(decide(en).unwrap().code, "eng");
         assert_eq!(decide(es).unwrap().code, "spa");
+    }
+
+    #[test]
+    fn language_tags_map_to_tesseract_codes() {
+        assert_eq!(from_bcp47("pt-BR").as_deref(), Some("por"));
+        assert_eq!(from_bcp47("en_US").as_deref(), Some("eng"));
+        assert_eq!(from_bcp47("la").as_deref(), Some("lat"));
+        assert_eq!(from_bcp47("zh-Hant").as_deref(), Some("chi_tra"));
+        assert_eq!(from_bcp47("tlh"), None);
+        assert_eq!(from_bcp47(""), None);
+    }
+
+    fn pdf_with_lang(lang: Option<&str>) -> std::path::PathBuf {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.add_object(dictionary! { "Type" => "Pages", "Kids" => vec![], "Count" => 0 });
+        let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages };
+        if let Some(l) = lang {
+            catalog.set("Lang", Object::string_literal(l));
+        }
+        let root = doc.add_object(catalog);
+        doc.trailer.set("Root", root);
+        let path = std::env::temp_dir().join(format!("ocr-rust-lang-{}-{}.pdf", std::process::id(), lang.unwrap_or("none")));
+        doc.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_declared_language_is_read_from_the_catalog() {
+        let with = pdf_with_lang(Some("pt-BR"));
+        let without = pdf_with_lang(None);
+        assert_eq!(declared(&with).as_deref(), Some("por"));
+        assert_eq!(declared(&without), None);
+        assert_eq!(declared(std::path::Path::new("/does/not/exist.pdf")), None);
+        std::fs::remove_file(with).ok();
+        std::fs::remove_file(without).ok();
     }
 
     #[test]

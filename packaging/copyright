@@ -1,0 +1,25 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ocr-rust
+Upstream-Contact: Djair Guilherme da Silva Junior <djair.jr@gmail.com>
+Source: https://github.com/djairjr/ocr-rust
+
+Files: *
+Copyright: 2026 Djair Guilherme da Silva Junior
+License: MIT
+ See /usr/share/doc/ocr-rust/LICENSE.
+
+Files: usr/lib/ocr-rust/libpdfium.so
+Copyright: 2014 The PDFium Authors; packaging 2014-2025 Benoit Blanchon (bblanchon/pdfium-binaries)
+License: BSD-3-Clause and Apache-2.0
+ PDFium is BSD-3-Clause, with parts under Apache-2.0 and other permissive licenses. The texts of
+ every component are in /usr/share/doc/ocr-rust/pdfium-licenses/.
+
+Comment: Statically linked into /usr/bin/ocr-rust
+ Tesseract OCR (Apache-2.0, https://github.com/tesseract-ocr/tesseract) and Leptonica (BSD-2-Clause
+ style, http://www.leptonica.org/about-the-license.html) are compiled from source and linked into the
+ binary by the tesseract-rs crate (MIT). The Rust crates the program depends on are MIT or Apache-2.0;
+ `cargo tree` lists them, `Cargo.lock` pins them.
+
+Comment: Language data
+ Not bundled. The package recommends the Debian packages tesseract-ocr-eng, tesseract-ocr-por and
+ tesseract-ocr-script-latn (Apache-2.0).

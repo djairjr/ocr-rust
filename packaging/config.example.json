@@ -1,0 +1,8 @@
+{
+  "tessdata": "/usr/share/tesseract-ocr/5/tessdata",
+  "tessdata_best": "/home/you/.local/share/ocr-rust/tessdata_best",
+  "output_dir": "/home/you/.local/share/ocr-rust/jobs",
+  "format": "md",
+  "jobs": 6,
+  "keep_headers": false
+}
