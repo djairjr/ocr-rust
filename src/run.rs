@@ -1,0 +1,304 @@
+//! One document, end to end: the text layer where it is good, OCR where it is not, one record per
+//! page, then the output derived from the record.
+
+use crate::{
+    emit::{self, Format},
+    lang, ocr, paths,
+    pdf::{Pdf, Result},
+    quality,
+    record::{PageRecord, Registry, Task},
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+const DPI: f32 = 300.0;
+/// Below this mean confidence a page is read again with the better model, and flagged if it stays.
+const LOW_CONF: i32 = 70;
+/// Pages OCR'd to find the language when nothing else decides.
+const SAMPLE_PAGES: usize = 3;
+/// Text-layer pages that must agree before they decide the language of the scanned ones.
+const MIN_TEXT_PAGES_FOR_LANG: usize = 3;
+
+pub struct Options {
+    pub input: PathBuf,
+    pub format: Format,
+    /// `-` for standard output, a path, or `None` for `<output_dir>/<stem>.<ext>`.
+    pub output: Option<String>,
+    pub output_dir: PathBuf,
+    pub lang: Option<String>,
+    pub tessdata: Option<PathBuf>,
+    pub tessdata_best: Option<PathBuf>,
+    pub pdfium: Option<PathBuf>,
+    pub force: bool,
+    pub force_ocr: bool,
+    pub keep_headers: bool,
+    pub pages: Option<(u32, u32)>,
+    pub inspect: bool,
+}
+
+/// Exit codes, one meaning across the family: 0 done, 1 a person is needed, 2 could not be done.
+pub const DONE: i32 = 0;
+pub const NEEDS_PERSON: i32 = 1;
+
+fn installed_languages(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension()? == "traineddata" {
+                Some(p.file_stem()?.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The language chain: the caller, then the text layer, then a script-model OCR sample.
+/// `Err` carries the diagnosis for the person who has to choose.
+fn decide_language(
+    opts: &Options,
+    pdf: &Pdf,
+    reg: &Registry,
+    tessdata: &Path,
+    ocr_pages: &[u32],
+) -> std::result::Result<(String, &'static str), String> {
+    if let Some(l) = &opts.lang {
+        return Ok((l.clone(), "user"));
+    }
+    let mut log = vec!["- user: no --lang given".to_string()];
+
+    // Step 3: the pages that have a text layer.
+    let mut votes: HashMap<&str, usize> = HashMap::new();
+    for r in reg.done.values().filter(|r| r.source == "text") {
+        if let Some(l) = r.lang.as_deref() {
+            *votes.entry(l).or_default() += 1;
+        }
+    }
+    match votes.iter().max_by_key(|(_, n)| **n) {
+        Some((l, n)) if *n >= MIN_TEXT_PAGES_FOR_LANG => return Ok((l.to_string(), "text-layer")),
+        Some((l, n)) => log.push(format!("- text layer: `{l}` on {n} page(s); need {MIN_TEXT_PAGES_FOR_LANG} agreeing")),
+        None => log.push("- text layer: no page with a usable text layer".into()),
+    }
+
+    // Step 4: OCR a few pages with the Latin-script model and detect on what comes out.
+    let engine = match ocr::Engine::new(tessdata, "Latin") {
+        Ok(e) => e,
+        Err(e) => {
+            log.push(format!("- ocr sample: the script model `Latin` is not available ({e})"));
+            return Err(diagnosis(&log, tessdata));
+        }
+    };
+    let step = (ocr_pages.len() / SAMPLE_PAGES).max(1);
+    let sample: Vec<u32> = ocr_pages.iter().step_by(step).take(SAMPLE_PAGES).copied().collect();
+    let mut text = String::new();
+    for p in &sample {
+        if let Ok((px, w, h)) = pdf.render_gray(*p, DPI) {
+            if let Ok((t, _)) = engine.read(&px, w, h) {
+                text.push_str(&t);
+                text.push('\n');
+            }
+        }
+    }
+    match lang::decide(&text) {
+        Ok(d) => Ok((d.code, "ocr-sample")),
+        Err(why) => {
+            let shown: String = text.split_whitespace().take(40).collect::<Vec<_>>().join(" ");
+            log.push(format!("- ocr sample: pages {sample:?}: {why}"));
+            log.push(format!("  text read: \"{shown} ...\""));
+            Err(diagnosis(&log, tessdata))
+        }
+    }
+}
+
+fn diagnosis(log: &[String], tessdata: &Path) -> String {
+    format!(
+        "The language of this document could not be decided reliably:\n{}\n\nInstalled languages in {}: {}\n\nRun again with --lang <code> (for example --lang por).",
+        log.join("\n"),
+        tessdata.display(),
+        installed_languages(tessdata).join(" ")
+    )
+}
+
+/// Why each page would be read from the text layer or sent to OCR.
+fn inspect(pdf: &Pdf, first: u32, last: u32) -> i32 {
+    println!("page\tchars\tjunk\tvowel\tspaced\tverdict");
+    let (mut text, mut ocr) = (0, 0);
+    for n in first..=last {
+        let q = quality::assess(&crate::clean::normalize(&pdf.text(n)));
+        let f = |v: Option<f32>| v.map_or("-".to_string(), |x| format!("{x:.2}"));
+        let verdict = match q.reason {
+            None => {
+                text += 1;
+                "text".to_string()
+            }
+            Some(r) => {
+                ocr += 1;
+                format!("ocr ({r})")
+            }
+        };
+        println!("{n}\t{}\t{:.3}\t{}\t{}\t{verdict}", q.chars, q.junk, f(q.vowel), f(q.spaced));
+    }
+    eprintln!("{text} page(s) from the text layer, {ocr} to OCR");
+    DONE
+}
+
+pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
+    let pdfium = paths::find_pdfium(opts.pdfium.as_deref())?;
+    let pdf = Pdf::open(&pdfium, &opts.input)?;
+    let total = pdf.page_count();
+    let (first, last) = opts.pages.map_or((1, total), |(a, b)| (a.max(1), b.min(total)));
+    if first > last {
+        return Err(format!("page range is empty: the document has {total} pages").into());
+    }
+
+    if opts.inspect {
+        return Ok(inspect(&pdf, first, last));
+    }
+
+    let stem = opts.input.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
+    std::fs::create_dir_all(&opts.output_dir)?;
+    let reg_path = opts.output_dir.join(format!("{stem}.pages.jsonl"));
+    let task_path = opts.output_dir.join(format!("{stem}.task.json"));
+    let mut reg = Registry::open(&reg_path, opts.force)?;
+    let mut task = Task {
+        input: opts.input.display().to_string(),
+        pages: total,
+        state: "running".into(),
+        ..Default::default()
+    };
+    task.write(&task_path)?;
+
+    // Phase 1: the text layer, which is cheap. Pages it cannot serve are queued for OCR.
+    let mut ocr_pages: Vec<(u32, Vec<String>)> = Vec::new();
+    for n in first..=last {
+        if reg.done.contains_key(&n) {
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let t = Instant::now();
+        let prep = quality::prepare(&crate::clean::normalize(&pdf.text(n)));
+        let q = quality::assess_prepared(&prep);
+        if !opts.force_ocr && q.ok() {
+            let det = lang::decide(&prep.text).ok();
+            // Information, not a defect: symbols the PDF has no Unicode value for were dropped.
+            let flags = if prep.dropped > 0 { vec![format!("symbols_dropped:{}", prep.dropped)] } else { vec![] };
+            reg.append(PageRecord {
+                page: n,
+                source: "text".into(),
+                lang: det.map(|d| d.code),
+                lang_by: Some("text-layer".into()),
+                conf: None,
+                flags,
+                secs: t.elapsed().as_secs_f32(),
+                text: prep.text,
+            })?;
+        } else {
+            let mut flags = Vec::new();
+            if let Some(why) = q.reason.filter(|r| *r != "short") {
+                flags.push(format!("text_layer_rejected:{why}"));
+            }
+            ocr_pages.push((n, flags));
+        }
+    }
+    let n_text = reg.done.values().filter(|r| r.source == "text").count();
+    eprintln!("{} pages: {n_text} from the text layer, {} to OCR", last - first + 1, ocr_pages.len());
+
+    // Phase 2: OCR.
+    let mut cancelled = cancel.load(Ordering::Relaxed);
+    if !ocr_pages.is_empty() && !cancelled {
+        let tessdata = paths::find_tessdata(opts.tessdata.as_deref())?;
+        let nums: Vec<u32> = ocr_pages.iter().map(|(n, _)| *n).collect();
+        let (lang_code, lang_by) = match decide_language(opts, &pdf, &reg, &tessdata, &nums) {
+            Ok(x) => x,
+            Err(diag) => {
+                eprintln!("{diag}");
+                task.state = "needs_lang".into();
+                task.diagnosis = Some(diag);
+                task.recorded = reg.done.len();
+                task.write(&task_path)?;
+                return Ok(NEEDS_PERSON);
+            }
+        };
+        task.lang = Some(lang_code.clone());
+        eprintln!("language: {lang_code} (decided by {lang_by})");
+        let fast = ocr::Engine::new(&tessdata, &lang_code)?;
+        let best = match &opts.tessdata_best {
+            Some(d) => Some(ocr::Engine::new(d, &lang_code)?),
+            None => None,
+        };
+        for (n, mut flags) in ocr_pages {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let t = Instant::now();
+            let (px, w, h) = pdf.render_gray(n, DPI)?;
+            let (mut text, mut conf) = fast.read(&px, w, h)?;
+            if conf < LOW_CONF && !text.trim().is_empty() {
+                if let Some(b) = &best {
+                    let (t2, c2) = b.read(&px, w, h)?;
+                    flags.push("retried_best".into());
+                    if c2 > conf {
+                        (text, conf) = (t2, c2);
+                    }
+                }
+            }
+            if text.trim().is_empty() {
+                flags.push("empty".into());
+            } else {
+                if conf < LOW_CONF {
+                    flags.push("low_conf".into());
+                }
+                if let Some(why) = quality::assess(&crate::clean::normalize(&text)).reason.filter(|r| *r != "short") {
+                    flags.push(format!("ocr_junk:{why}"));
+                }
+            }
+            eprintln!("page {n}/{total}: ocr {:.1}s conf {conf}{}", t.elapsed().as_secs_f32(), if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) });
+            reg.append(PageRecord {
+                page: n,
+                source: "ocr".into(),
+                lang: Some(lang_code.clone()),
+                lang_by: Some(lang_by.into()),
+                conf: Some(conf),
+                flags,
+                secs: t.elapsed().as_secs_f32(),
+                text,
+            })?;
+        }
+    }
+
+    // Output, derived from the record, for whatever was finished.
+    let recs: Vec<&PageRecord> = reg.done.range(first..=last).map(|(_, r)| r).collect();
+    task.recorded = reg.done.len();
+    task.flagged = recs.iter().filter(|r| r.needs_person()).map(|r| r.page).collect();
+    task.state = if cancelled { "cancelled" } else { "finished" }.into();
+    task.write(&task_path)?;
+
+    let body = emit::render(&recs, opts.format, opts.keep_headers);
+    match opts.output.as_deref() {
+        Some("-") => print!("{body}"),
+        other => {
+            let path = other
+                .map(PathBuf::from)
+                .unwrap_or_else(|| opts.output_dir.join(format!("{stem}.{}", opts.format.ext())));
+            std::fs::write(&path, body)?;
+            println!("{}", path.display());
+        }
+    }
+    eprintln!("record: {}", reg.path().display());
+    if !task.flagged.is_empty() {
+        eprintln!("pages that need a person: {:?}", task.flagged);
+    }
+    Ok(if cancelled || !task.flagged.is_empty() { NEEDS_PERSON } else { DONE })
+}

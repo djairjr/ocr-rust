@@ -1,0 +1,22 @@
+[package]
+name = "ocr-rust"
+version = "0.0.1"
+edition = "2024"
+description = "PDF to text for agents: text layer first, Tesseract OCR for scanned pages, one binary."
+license = "MIT"
+authors = ["Djair Guilherme da Silva Junior <djair.jr@gmail.com>"]
+repository = "https://github.com/djairjr/ocr-rust"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+libc = "0.2"
+pdfium-render = "0.9.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Tesseract + Leptonica compiled from source and linked statically (no system libtesseract).
+tesseract-rs = { version = "0.6.1", features = ["build-tesseract"] }
+whatlang = "0.18"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
