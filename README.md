@@ -20,13 +20,28 @@ from `/usr/lib/ocr-rust/`. There is no Python and no external OCR program.
 
 ## Where this belongs: a specialised mini-harness
 
-One of a small family of programs built for my own use. Each puts a model on one repetitive,
-long-running job and gives an agent a narrow, task-shaped way to ask for the result — `submit` →
-`status` → `result`, with the state on disk. Siblings:
-[yt-transcribe](https://github.com/djairjr/yt-transcribe) (speech to subtitles) and
-[rustranslator](https://github.com/djairjr/rustranslator) (markdown translation). The output of this
-one is made to feed that one: the `md` format carries `<!-- page N -->` anchors as raw HTML, which
-rustranslator leaves untouched.
+This is one of a small family of programs built for my own use: **specialised mini-harnesses**. Each
+is a single program that puts a model on one repetitive, long-running job and gives an agent a
+narrow, task-shaped way to ask for the result — `submit` → `status` → `result`, with the state on
+disk. The reason for that shape is to take load off cloud models: whatever can be done on this
+machine, by a **smaller model specialised for that one job**, is done here, and the cloud keeps only
+what genuinely needs it. Here the model is Tesseract, run in this process from language data on this
+disk, and nothing goes to the cloud; the rest of the shape — the page record, the resume, the
+text-layer-before-OCR ladder — is what makes a local model usable in practice instead of a demo.
+
+The three are sibling applications, built on the same pattern (one binary, the same MCP tools, state
+on disk, a resumable record, a `.deb`, and the same exit codes: `0` done, `1` a person is needed,
+`2` could not be done):
+
+| Program | Job | The local model |
+|---|---|---|
+| [yt-transcribe](https://github.com/djairjr/yt-transcribe) | what a video says → timed transcript | Parakeet TDT on ONNX Runtime |
+| [rustranslator](https://github.com/djairjr/rustranslator) | markdown translation, where a cloud model reviews only the residue | a local translation model |
+| **ocr-rust** (this one) | what a PDF says → text with page numbers | Tesseract |
+
+The output of this one is made to feed the translator: the `md` format carries `<!-- page N -->`
+anchors as raw HTML, which rustranslator leaves untouched. Today the chain goes through a file,
+because `rustranslator translate` takes a path and not standard input:
 
 ```bash
 rustranslator translate "$(ocr-rust book.pdf -f md --output-dir ./out)"
