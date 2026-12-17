@@ -74,6 +74,10 @@ struct Cli {
     #[arg(long)]
     inspect: bool,
 
+    /// OCR workers (default: half of the hardware threads).
+    #[arg(short, long)]
+    jobs: Option<usize>,
+
     /// Only these pages: `12` or `10-20`.
     #[arg(long, value_parser = parse_pages)]
     pages: Option<(u32, u32)>,
@@ -119,6 +123,7 @@ fn main() -> ExitCode {
         keep_headers: cli.keep_headers,
         pages: cli.pages,
         inspect: cli.inspect,
+        jobs: cli.jobs,
     };
     match run::run(&opts, &cancel) {
         Ok(code) => ExitCode::from(code as u8),

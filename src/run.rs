@@ -11,7 +11,10 @@ use crate::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, mpsc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -38,6 +41,8 @@ pub struct Options {
     pub keep_headers: bool,
     pub pages: Option<(u32, u32)>,
     pub inspect: bool,
+    /// OCR workers; `None` is half the hardware threads.
+    pub jobs: Option<usize>,
 }
 
 /// Exit codes, one meaning across the family: 0 done, 1 a person is needed, 2 could not be done.
@@ -126,6 +131,88 @@ fn diagnosis(log: &[String], tessdata: &Path) -> String {
         tessdata.display(),
         installed_languages(tessdata).join(" ")
     )
+}
+
+struct Work {
+    n: u32,
+    flags: Vec<String>,
+    px: Vec<u8>,
+    w: u32,
+    h: u32,
+    rendered: Instant,
+}
+
+/// Half the hardware threads, at least one: the rest is for PDFium, the desk and the Wi-Fi.
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+fn ocr_worker(
+    rx: &Mutex<mpsc::Receiver<Work>>,
+    tx: &mpsc::Sender<std::result::Result<PageRecord, String>>,
+    tessdata: &Path,
+    best_dir: Option<&Path>,
+    lang_code: &str,
+    lang_by: &'static str,
+) {
+    let engines = ocr::Engine::new(tessdata, lang_code)
+        .and_then(|fast| Ok((fast, best_dir.map(|d| ocr::Engine::new(d, lang_code)).transpose()?)));
+    let (fast, best) = match engines {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = tx.send(Err(e.to_string()));
+            return;
+        }
+    };
+    loop {
+        // The lock is held only while waiting for a page, never while reading it.
+        let job = match rx.lock().map(|r| r.recv()) {
+            Ok(Ok(j)) => j,
+            _ => return,
+        };
+        let Work { n, mut flags, px, w, h, rendered } = job;
+        let read = fast.read(&px, w, h).map_err(|e| format!("page {n}: {e}"));
+        let (mut text, mut conf) = match read {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        if conf < LOW_CONF && !text.trim().is_empty() {
+            if let Some(b) = &best {
+                if let Ok((t2, c2)) = b.read(&px, w, h) {
+                    flags.push("retried_best".into());
+                    if c2 > conf {
+                        (text, conf) = (t2, c2);
+                    }
+                }
+            }
+        }
+        if text.trim().is_empty() {
+            flags.push("empty".into());
+        } else {
+            if conf < LOW_CONF {
+                flags.push("low_conf".into());
+            }
+            if let Some(why) = quality::assess(&crate::clean::normalize(&text)).reason.filter(|r| *r != "short") {
+                flags.push(format!("ocr_junk:{why}"));
+            }
+        }
+        let rec = PageRecord {
+            page: n,
+            source: "ocr".into(),
+            lang: Some(lang_code.to_string()),
+            lang_by: Some(lang_by.into()),
+            conf: Some(conf),
+            flags,
+            secs: rendered.elapsed().as_secs_f32(),
+            text,
+        };
+        if tx.send(Ok(rec)).is_err() {
+            return;
+        }
+    }
 }
 
 /// Why each page would be read from the text layer or sent to OCR.
@@ -232,49 +319,63 @@ pub fn run(opts: &Options, cancel: &AtomicBool) -> Result<i32> {
         };
         task.lang = Some(lang_code.clone());
         eprintln!("language: {lang_code} (decided by {lang_by})");
-        let fast = ocr::Engine::new(&tessdata, &lang_code)?;
-        let best = match &opts.tessdata_best {
-            Some(d) => Some(ocr::Engine::new(d, &lang_code)?),
-            None => None,
+        // One engine per worker, created inside the worker: Tesseract instances are independent,
+        // PDFium is not, so rendering stays on this thread and only the reading is spread out.
+        let jobs = opts.jobs.unwrap_or_else(default_jobs).clamp(1, ocr_pages.len());
+        eprintln!("ocr: {jobs} worker(s)");
+        let best_dir = opts.tessdata_best.as_deref();
+        let (work_tx, work_rx) = mpsc::sync_channel::<Work>(jobs * 2);
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        let (done_tx, done_rx) = mpsc::channel::<std::result::Result<PageRecord, String>>();
+        let mut failure: Option<String> = None;
+        let mut record = |reg: &mut Registry, r: std::result::Result<PageRecord, String>| -> Result<()> {
+            match r {
+                Ok(rec) => {
+                    eprintln!(
+                        "page {}/{total}: ocr {:.1}s conf {}{}",
+                        rec.page,
+                        rec.secs,
+                        rec.conf.unwrap_or(0),
+                        if rec.flags.is_empty() { String::new() } else { format!(" [{}]", rec.flags.join(",")) }
+                    );
+                    reg.append(rec)?;
+                }
+                Err(e) => failure = failure.take().or(Some(e)),
+            }
+            Ok(())
         };
-        for (n, mut flags) in ocr_pages {
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..jobs {
+                let (rx, tx) = (work_rx.clone(), done_tx.clone());
+                let (tessdata, lang_code) = (&tessdata, &lang_code);
+                scope.spawn(move || ocr_worker(&rx, &tx, tessdata, best_dir, lang_code, lang_by));
             }
-            let t = Instant::now();
-            let (px, w, h) = pdf.render_gray(n, DPI)?;
-            let (mut text, mut conf) = fast.read(&px, w, h)?;
-            if conf < LOW_CONF && !text.trim().is_empty() {
-                if let Some(b) = &best {
-                    let (t2, c2) = b.read(&px, w, h)?;
-                    flags.push("retried_best".into());
-                    if c2 > conf {
-                        (text, conf) = (t2, c2);
-                    }
+            // Only the workers hold the receiver now: if they all die, `send` fails instead of
+            // blocking for ever.
+            drop(work_rx);
+            drop(done_tx);
+            for (n, flags) in ocr_pages {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let t = Instant::now();
+                let (px, w, h) = pdf.render_gray(n, DPI)?;
+                if work_tx.send(Work { n, flags, px, w, h, rendered: t }).is_err() {
+                    break;
+                }
+                while let Ok(r) = done_rx.try_recv() {
+                    record(&mut reg, r)?;
                 }
             }
-            if text.trim().is_empty() {
-                flags.push("empty".into());
-            } else {
-                if conf < LOW_CONF {
-                    flags.push("low_conf".into());
-                }
-                if let Some(why) = quality::assess(&crate::clean::normalize(&text)).reason.filter(|r| *r != "short") {
-                    flags.push(format!("ocr_junk:{why}"));
-                }
+            drop(work_tx);
+            for r in done_rx {
+                record(&mut reg, r)?;
             }
-            eprintln!("page {n}/{total}: ocr {:.1}s conf {conf}{}", t.elapsed().as_secs_f32(), if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) });
-            reg.append(PageRecord {
-                page: n,
-                source: "ocr".into(),
-                lang: Some(lang_code.clone()),
-                lang_by: Some(lang_by.into()),
-                conf: Some(conf),
-                flags,
-                secs: t.elapsed().as_secs_f32(),
-                text,
-            })?;
+            Ok(())
+        })?;
+        if let Some(e) = failure {
+            return Err(e.into());
         }
     }
 
